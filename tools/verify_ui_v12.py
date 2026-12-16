@@ -1,0 +1,26 @@
+"""Sensor display choices preserve the same recording, sample and quality UI."""
+from pathlib import Path
+import json
+from playwright.sync_api import sync_playwright,expect
+ROOT=Path(__file__).resolve().parents[1];OUT=ROOT/'artifacts';manifest=json.loads((OUT/'v11-final-recordings.json').read_text());report={'errors':[],'api_errors':[],'rrd_requests':[],'checks':[]}
+with sync_playwright() as p:
+ b=p.chromium.launch(headless=True,args=['--no-sandbox','--use-angle=gl']);page=b.new_page(viewport={'width':1600,'height':1050})
+ page.on('pageerror',lambda e:report['errors'].append(str(e)));page.on('response',lambda r:report['api_errors'].append([r.status,r.url]) if '/api/' in r.url and r.status>=400 else None);page.on('request',lambda r:report['rrd_requests'].append(r.url) if '/recording.rrd?' in r.url else None)
+ def ready():
+  page.locator('.sensor-viewport canvas').wait_for(timeout=90000);page.locator('.viewer-loading').wait_for(state='hidden',timeout=90000);page.locator('.quality-metrics').wait_for()
+ def mode(name):return page.get_by_role('group',name='센서 표시 방식',exact=True).get_by_role('button',name=name,exact=True)
+ def check(message):report['checks'].append(message);print(message,flush=True)
+ try:
+  page.goto(f'http://127.0.0.1:8765/?policy={manifest["policy_id"]}&view=sensors',wait_until='networkidle');ready();expect(mode('맵·로봇')).to_have_attribute('aria-pressed','true');frame=page.get_by_label('센서 프레임',exact=True);frame.fill('60');target=manifest['runs'][0]['window_steps'][0]+60
+  expect(page.locator('.sensor-quality')).to_have_attribute('data-frame-step',str(target));page.get_by_role('button',name='높이 값',exact=True).click();page.locator('.quality-metrics').evaluate('(e)=>e.dataset.persistV12="same"');page.locator('.coverage-view').evaluate('(e)=>e.dataset.persistV12="same"');page.screenshot(path=str(OUT/'v12-scene.png'))
+  mode('점만').click();ready();expect(frame).to_have_value('60');expect(mode('점만')).to_have_attribute('aria-pressed','true');expect(page.locator('.rerun-host')).to_have_attribute('data-sensor-view','points');expect(page.locator('.sensor-summary')).to_contain_text('몸체 주변 수평 격자');expect(page.locator('.quality-metrics')).to_have_attribute('data-persist-v12','same');expect(page.locator('.coverage-view')).to_have_attribute('data-persist-v12','same');expect(page.get_by_role('button',name='높이 값',exact=True)).to_have_attribute('aria-pressed','true');page.locator('.sensor-viewport canvas').evaluate('(e)=>e.dataset.persistV12="points"');page.screenshot(path=str(OUT/'v12-points.png'));check('scene -> original relative points keeps source sample, metrics DOM and height mode')
+  count=len(report['rrd_requests']);page.get_by_role('button',name='센서 기록 재생',exact=True).click();page.wait_for_timeout(450);page.get_by_role('button',name='센서 재생 정지',exact=True).click();index=int(frame.input_value());assert index>70;assert len(report['rrd_requests'])==count;expect(page.locator('.sensor-viewport canvas')).to_have_attribute('data-persist-v12','points');check('points animate with same shared source clock; no RRD/canvas rebuild per frame')
+  page.get_by_role('button',name='크게 보기',exact=True).click();d=page.get_by_role('dialog',name='센서 원본 크게 보기');expect(d.locator('canvas')).to_have_attribute('data-persist-v12','points');mode('맵·로봇').click();ready();expect(d.get_by_label('센서 프레임',exact=True)).to_have_value(str(index));expect(mode('맵·로봇')).to_have_attribute('aria-pressed','true');expect(page.locator('.sensor-quality')).to_have_attribute('data-frame-step',str(manifest['runs'][0]['window_steps'][0]+index));page.locator('.sensor-viewport canvas').evaluate('(e)=>e.dataset.persistV12="scene"');page.screenshot(path=str(OUT/'v12-expanded-scene.png'));page.keyboard.press('Escape');expect(page.locator('.sensor-viewport canvas')).to_have_attribute('data-persist-v12','scene');check('enlarged view offers both modes, retains frame on switch, and returns same canvas inline')
+  mode('점만').click();ready();page.get_by_label('센서 자료',exact=True).select_option(manifest['runs'][1]['run_id']);ready();expect(mode('점만')).to_have_attribute('aria-pressed','true');expect(page.get_by_label('센서 프레임',exact=True)).to_have_value('0');expect(page.locator('.sensor-quality')).to_have_attribute('data-frame-step',str(manifest['runs'][1]['window_steps'][0]));mode('맵·로봇').click();ready();expect(page.get_by_label('센서 프레임',exact=True)).to_have_value('0');expect(page.locator('.sensor-summary')).to_contain_text('세계 좌표');check('failure recording supports both modes and preserves the chosen display style on source switch')
+  for width in [1280,768,390]:
+   page.set_viewport_size({'width':width,'height':900});page.wait_for_timeout(100);assert not page.evaluate('document.documentElement.scrollWidth>innerWidth'),width
+  assert any('view=points' in u for u in report['rrd_requests']) and any('view=scene' in u for u in report['rrd_requests']);assert not report['errors'],report['errors'];assert not report['api_errors'],report['api_errors'];report['status']='passed'
+ except Exception as e:
+  report.update(status='failed',failure=str(e));page.screenshot(path=str(OUT/'v12-browser-failure.png'));raise
+ finally:
+  (OUT/'v12-browser-report.json').write_text(json.dumps(report,ensure_ascii=False,indent=2));b.close()

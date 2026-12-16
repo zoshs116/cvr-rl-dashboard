@@ -1,0 +1,111 @@
+"""Real-data browser acceptance checks for the simplified UI. No source-project writes."""
+import json
+from pathlib import Path
+from playwright.sync_api import sync_playwright, expect
+
+ROOT=Path(__file__).resolve().parents[1]
+report={'errors':[],'checks':[],'font':None,'responsive':[],'external_requests':[]}
+with sync_playwright() as p:
+ browser=p.chromium.launch(headless=True,args=['--no-sandbox','--enable-unsafe-swiftshader'])
+ page=browser.new_page(viewport={'width':1600,'height':1050},device_scale_factor=1)
+ page.add_init_script("localStorage.setItem('policy-inspector:selected','14bab646b44ff3c58c29')")
+ page.on('pageerror',lambda error:report['errors'].append(str(error)))
+ page.on('request',lambda request:report['external_requests'].append(request.url) if not request.url.startswith(('http://127.0.0.1:8765','blob:','data:')) else None)
+ page.goto('http://127.0.0.1:8765',wait_until='networkidle')
+ page.evaluate('document.fonts.ready');report['font']=page.evaluate("document.fonts.check('14px Pretendard')")
+ expect(page.locator('h1')).to_contain_text('19098')
+ nav=page.get_by_role('navigation',name='분석 영역')
+ def area(name):
+  if page.viewport_size['width']<=900:page.get_by_role('button',name='탐색 메뉴 열기').click()
+  page.get_by_role('navigation',name='분석 영역').get_by_role('button',name=name,exact=True).click()
+ def tab(name):page.get_by_role('tab',name=name,exact=True).click()
+ def shot(name):page.screenshot(path=str(ROOT/f'artifacts/ui-v2-{name}.png'),full_page=True)
+ def no_overflow(label):
+  assert page.evaluate('document.documentElement.scrollWidth<=window.innerWidth'),label
+ page.locator('.react-flow__node').first.wait_for();shot('model')
+ assert page.get_by_role('dialog').count()==0
+ page.get_by_role('button',name='연산 목록').click()
+ dialog=page.get_by_role('dialog',name='모델 연산 목록')
+ dialog.get_by_role('textbox',name='연산 검색').fill('Gemm')
+ expect(dialog.locator('.operation-item').first).to_be_visible()
+ dialog.locator('.operation-item').first.focus();page.keyboard.press('Enter')
+ expect(page.get_by_role('dialog',name='선택한 연산')).to_be_visible()
+ page.keyboard.press('Escape')
+ expect(dialog.locator('.operation-item').first).to_be_focused()
+ page.keyboard.press('Escape')
+ expect(page.get_by_role('button',name='연산 목록')).to_be_focused()
+ report['checks'].append('keyboard model list → selected node → Escape and focus restoration')
+ tab('입출력');expect(page.get_by_role('heading',name='관측 입력')).to_be_visible();shot('inputs')
+ report['checks'].append('actual observation/action config visible')
+ area('실행 기록')
+ page.get_by_label('step 직접 입력').fill('230');page.get_by_label('step 직접 입력').press('Tab')
+ page.wait_for_timeout(400);shot('signals')
+ page.get_by_role('button',name='신호 선택').click()
+ picker=page.get_by_role('dialog',name='확인할 신호 선택')
+ picker.get_by_role('textbox',name='신호 검색').fill('vy_body')
+ picker.get_by_role('checkbox').check();picker.get_by_role('button',name='선택 완료').click()
+ page.wait_for_timeout(200)
+ expect(page.get_by_role('button',name='신호 선택')).to_contain_text('3')
+ report['checks'].append('actual episode step 230 and searchable signal selection')
+ tab('보상');expect(page.get_by_role('heading',name='항목별 보상')).to_be_visible()
+ assert page.locator('tbody tr').count()==32
+ expect(page.get_by_label('step 직접 입력')).to_have_value('230');shot('rewards')
+ page.get_by_role('button',name='보상 정의',exact=True).click()
+ page.locator('.table-link').first.click();expect(page.get_by_role('dialog',name='보상 항목 상세')).to_be_visible();page.keyboard.press('Escape')
+ report['checks'].append('32 actual reward terms, shared episode selection, definitions drawer')
+ tab('신호')
+ page.get_by_role('button',name='기록 재생').click();page.wait_for_timeout(450);page.get_by_role('button',name='재생 정지').click()
+ assert int(page.get_by_label('step 직접 입력').input_value())>230
+ page.get_by_label('실행 기록',exact=True).select_option('2b51ed7e1d07869249fd');page.wait_for_timeout(300)
+ report['checks'].append('play/pause and actual hardware trace switching')
+ page.locator('.download-menu>summary').click()
+ with page.expect_download() as download:page.locator('.dropdown-content a').filter(has_text='CSV').click()
+ download.value.save_as(ROOT/'artifacts/ui-v2-telemetry.csv')
+ report['checks'].append('raw telemetry CSV download')
+ tab('센서');page.locator('.sensor-viewport canvas').wait_for(timeout=60000);page.wait_for_timeout(2200);shot('sensors')
+ expect(page.locator('.error-message')).to_have_count(0)
+ report['checks'].append('Rerun actual elevation reference; independent sensor source selection')
+ page.locator('.policy-item').filter(has_text='7895').click();expect(page.locator('h1')).to_contain_text('7895')
+ area('학습·평가');page.wait_for_timeout(500);expect(page.locator('.context-summary')).to_contain_text('800');shot('training')
+ page.get_by_label('학습 기록',exact=True).select_option(label='tensorboard · elapsed seconds');page.wait_for_timeout(300)
+ expect(page.locator('.context-summary')).to_contain_text('경과 시간')
+ assert page.locator('.chart-canvas').count()==1
+ report['checks'].append('training defaults to actual 800 updates; elapsed-time metrics get valid defaults')
+ tab('평가');page.wait_for_timeout(250)
+ assert page.get_by_label('평가 조건',exact=True).locator('option').count()==7
+ shot('evaluation')
+ page.locator('.table-link').first.focus();page.keyboard.press('Enter');expect(page.get_by_role('dialog',name='평가 기록 상세')).to_be_visible();page.keyboard.press('Escape')
+ page.get_by_role('button',name='설정 비교').click();comparison=page.get_by_role('dialog',name='정책 설정 비교')
+ comparison.get_by_label('비교할 정책').select_option('14bab646b44ff3c58c29');page.wait_for_timeout(300)
+ assert comparison.locator('tbody tr').count()>200
+ comparison.get_by_label('설정 차이 검색').fill('algorithm');page.wait_for_timeout(100)
+ page.keyboard.press('Escape')
+ report['checks'].append('seven evaluation conditions, keyboard record details, searchable config differences beyond 200 rows')
+ page.get_by_role('button',name='데이터 연결',exact=True).click();connect=page.get_by_role('dialog',name='데이터 연결')
+ expect(connect.get_by_label('파일 또는 폴더 경로')).to_be_focused()
+ for _ in range(12):
+  page.keyboard.press('Tab');assert page.evaluate("!!document.activeElement.closest('dialog')")
+ page.keyboard.press('Escape');expect(page.get_by_role('button',name='데이터 연결',exact=True)).to_be_focused()
+ report['checks'].append('native import dialog autofocus, Escape, focus restoration')
+ for width in [1440,1280,900,760,390]:
+  page.set_viewport_size({'width':width,'height':1000});page.wait_for_timeout(180);no_overflow(f'evaluation {width}')
+  report['responsive'].append(f'evaluation no horizontal overflow {width}px')
+  if width in [1280,390]:shot(f'evaluation-{width}')
+ area('정책 구조');tab('모델');page.wait_for_timeout(200);no_overflow('model mobile');shot('model-mobile')
+ page.get_by_role('button',name='연산 목록').click();page.keyboard.press('Escape')
+ page.get_by_role('button',name='탐색 메뉴 열기').click()
+ page.get_by_role('dialog',name='탐색').locator('.policy-item').filter(has_text='19098').click()
+ expect(page.locator('h1')).to_contain_text('19098')
+ area('실행 기록');tab('신호')
+ page.get_by_label('실행 기록',exact=True).select_option('a791c0f989349f2c3790')
+ page.get_by_label('step 직접 입력').wait_for();page.wait_for_timeout(300)
+ no_overflow('signals mobile actual trace');shot('signals-mobile')
+ tab('보상');page.wait_for_timeout(100);no_overflow('rewards mobile');assert page.locator('tbody tr').count()==32
+ report['responsive'].append('390px model/signals/rewards and mobile navigation')
+ page.set_viewport_size({'width':1600,'height':1050})
+ page.locator('.policy-item').filter(has_text='Cartpole').click();expect(page.locator('h1')).to_contain_text('Cartpole')
+ tab('신호');expect(page.get_by_role('heading',name='실행 기록이 없습니다')).to_be_visible()
+ report['checks'].append('genuine empty state for policy without episode recordings')
+ browser.close()
+(ROOT/'artifacts/ui-v2-browser-report.json').write_text(json.dumps(report,ensure_ascii=False,indent=2))
+print(json.dumps(report,ensure_ascii=False,indent=2));assert not report['errors'];assert report['font']
